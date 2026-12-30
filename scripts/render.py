@@ -13,6 +13,7 @@ Renders a 1080x1080 30fps 15.0s (450 frames, 5 pages x 90 frames hard cuts) edit
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import math
 from pathlib import Path
@@ -27,10 +28,12 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 WIDTH = 1080
 HEIGHT = 1080
 FPS = 30
-DEFAULT_FRAMES_PER_PAGE = 90  # 3.0s per page -> 450 frames = 15.0s for 5 pages
+DEFAULT_FRAMES_PER_PAGE = 90  # 3.0s per page
 FRAME_BG = (22, 23, 22)  # #161716
 CREAM_INK = (255, 253, 240)  # #fffdf0
 DARK_INK = (22, 23, 22)  # #161716
+VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi"}
+MAX_PAGES = 60
 
 # 5 signature page templates faithful to a01 reference strip
 PAGE_TEMPLATES = [
@@ -144,6 +147,102 @@ def split_runs(text: str) -> list[tuple[str, bool]]:
             cur_cjk = c
     runs.append((cur, cur_cjk))
     return runs
+
+
+def is_video_path(path: Path) -> bool:
+    return path.suffix.lower() in VIDEO_EXTS
+
+
+def probe_video_dimensions(video_path: Path) -> tuple[int, int]:
+    """Decode one auto-rotated frame via ffmpeg to verify video readability and get display size."""
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-i",
+        str(video_path),
+        "-frames:v",
+        "1",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "png",
+        "-",
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if res.returncode != 0 or not res.stdout:
+        err = res.stderr.decode("utf-8", errors="replace")[-300:]
+        raise ValueError(f"Cannot decode video '{video_path}': {err}")
+    with Image.open(io.BytesIO(res.stdout)) as im:
+        return im.size
+
+
+def _read_exact(stream: Any, n_bytes: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n_bytes:
+        chunk = stream.read(n_bytes - len(buf))
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+class VideoFrameStream:
+    """Memory-efficient streaming ffmpeg frame decoder that loops short clips cleanly."""
+
+    def __init__(self, video_path: Path, src_size: tuple[int, int], max_frames: int, fps: int = FPS) -> None:
+        sw, sh = src_size
+        max_dim = 1080
+        scale = min(1.0, max_dim / float(max(sw, sh)))
+        self.w = max(2, int(round(sw * scale)) // 2 * 2)
+        self.h = max(2, int(round(sh * scale)) // 2 * 2)
+        self.frame_bytes = self.w * self.h * 3
+        self.last_frame: Image.Image | None = None
+        cmd = [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-stream_loop",
+            "-1",
+            "-i",
+            str(video_path),
+            "-vf",
+            f"fps={fps},scale={self.w}:{self.h}:flags=lanczos",
+            "-frames:v",
+            str(max_frames),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ]
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def read_frame(self) -> Image.Image:
+        assert self.proc.stdout is not None
+        raw = _read_exact(self.proc.stdout, self.frame_bytes)
+        if len(raw) == self.frame_bytes:
+            img = Image.frombytes("RGB", (self.w, self.h), raw)
+            self.last_frame = img
+            return img
+        if self.last_frame is not None:
+            return self.last_frame
+        return Image.new("RGB", (self.w, self.h), FRAME_BG)
+
+    def close(self) -> None:
+        if self.proc.stdout is not None:
+            try:
+                self.proc.stdout.close()
+            except Exception:
+                pass
+        try:
+            self.proc.terminate()
+            self.proc.wait(timeout=3)
+        except Exception:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
 
 
 def cover_crop(img: Image.Image, target_w: int, target_h: int, focus: tuple[float, float], zoom: float = 1.0) -> Image.Image:
@@ -517,7 +616,7 @@ def resolve_inputs(config: dict[str, Any], skill_dir: Path) -> dict[str, Any]:
     if isinstance(raw_pages, list) and raw_pages:
         for idx, p in enumerate(raw_pages):
             if isinstance(p, dict):
-                src = p.get("source") or p.get("photo") or p.get("image")
+                src = p.get("source") or p.get("photo") or p.get("image") or p.get("video") or p.get("media")
                 if src:
                     sources.append(str(src))
                 captions.append(str(p.get("caption") or p.get("text") or DEFAULT_CAPTIONS[idx % len(DEFAULT_CAPTIONS)]))
@@ -526,16 +625,16 @@ def resolve_inputs(config: dict[str, Any], skill_dir: Path) -> dict[str, Any]:
                 focuses.append((float(f[0]), float(f[1])) if isinstance(f, (list, tuple)) and len(f) == 2 else None)
 
     if not sources:
-        src_list = config.get("sources") or config.get("photos") or config.get("images")
+        src_list = config.get("sources") or config.get("photos") or config.get("images") or config.get("videos") or config.get("media")
         if isinstance(src_list, list) and src_list:
             sources = [str(s) for s in src_list if s]
         else:
-            single = config.get("source") or config.get("photo") or config.get("image")
+            single = config.get("source") or config.get("photo") or config.get("image") or config.get("video") or config.get("media")
             if single:
                 sources = [str(single)]
 
     if not sources:
-        raise ValueError("SOURCE_MISSING:Provide at least one photo path via 'sources' or 'source'.")
+        raise ValueError("SOURCE_MISSING:Provide at least one photo or video path via 'sources' or 'source'.")
 
     if not captions:
         c_list = config.get("captions") or config.get("texts") or config.get("lines")
@@ -547,8 +646,8 @@ def resolve_inputs(config: dict[str, Any], skill_dir: Path) -> dict[str, Any]:
         if isinstance(raw_pages, list) and raw_pages:
             num_pages = len(raw_pages)
         else:
-            num_pages = 5
-    num_pages = max(1, min(10, num_pages))
+            num_pages = len(sources)
+    num_pages = max(1, min(MAX_PAGES, num_pages))
 
     raw_colors = config.get("colors") or config.get("palette")
     if isinstance(raw_colors, list) and raw_colors and not colors:
@@ -588,6 +687,7 @@ def resolve_inputs(config: dict[str, Any], skill_dir: Path) -> dict[str, Any]:
         pages.append(
             {
                 "source": src_path,
+                "is_video": is_video_path(src_path),
                 "focus": focus,
                 "base_zoom": base_zoom,
                 "caption": cap,
@@ -705,18 +805,33 @@ def main() -> int:
     total_frames = spec["total_frames"]
     duration = total_frames / float(FPS)
 
-    # Pre-load source images
-    loaded_sources: list[Image.Image] = []
+    # Pre-load still images & probe video dimensions
+    loaded_sources: list[Image.Image | None] = []
+    video_sizes: list[tuple[int, int] | None] = []
     for p in spec["pages"]:
-        try:
-            with Image.open(p["source"]) as im:
-                loaded_sources.append(ImageOps.exif_transpose(im).convert("RGB"))
-        except Exception as exc:
-            return emit_error("INVALID_IMAGE", f"Cannot open image '{p['source']}': {exc}")
+        if p["is_video"]:
+            try:
+                vsize = probe_video_dimensions(p["source"])
+                loaded_sources.append(None)
+                video_sizes.append(vsize)
+            except Exception as exc:
+                return emit_error("INVALID_VIDEO", f"Cannot read video '{p['source']}': {exc}")
+        else:
+            try:
+                with Image.open(p["source"]) as im:
+                    loaded_sources.append(ImageOps.exif_transpose(im).convert("RGB"))
+                    video_sizes.append(None)
+            except Exception as exc:
+                return emit_error("INVALID_IMAGE", f"Cannot open image '{p['source']}': {exc}")
 
-    # Pick 6 QA frames showing all 5 pages clearly + an extra mid-motion frame of Page 1
+    # Pick 6 QA frames showing representative pages & motion cleanly across 1..N pages
     n_pages = len(spec["pages"])
-    if n_pages == 5:
+    if n_pages == 1:
+        qa_indices = [
+            max(0, min(total_frames - 1, int(frames_per_page * frac)))
+            for frac in (0.04, 0.16, 0.34, 0.54, 0.74, 0.92)
+        ]
+    elif n_pages == 5:
         qa_indices = [
             int(frames_per_page * 0.25),
             int(frames_per_page * 0.78),
@@ -727,7 +842,13 @@ def main() -> int:
         ]
     else:
         qa_indices = [
-            max(0, min(total_frames - 1, int(round((k + 0.5) / 6.0 * (total_frames - 1)))))
+            max(
+                0,
+                min(
+                    total_frames - 1,
+                    min(n_pages - 1, int(round(k * (n_pages - 1) / 5.0))) * frames_per_page + int(frames_per_page * (0.28 if k == 0 else 0.55)),
+                ),
+            )
             for k in range(6)
         ]
     qa_index_set = set(qa_indices)
@@ -786,11 +907,19 @@ def main() -> int:
             base_half = build_base_half_mask(card_w, card_h, split_mode)
             shapes = get_motif_shapes(tmpl["motif"])
             src_img = loaded_sources[p_idx]
-
-            # Build slightly over-zoomed photo canvas once, then smoothly crop-zoom per frame for ultra-fast crispness
+            vid_stream: VideoFrameStream | None = None
+            big_photo: Image.Image | None = None
             pad_scale = 1.045
             big_w, big_h = int(round(card_w * pad_scale)), int(round(card_h * pad_scale))
-            big_photo = build_split_photo_canvas(src_img, big_w, big_h, split_mode, p["focus"], p["base_zoom"])
+
+            if p["is_video"]:
+                vsize = video_sizes[p_idx]
+                assert vsize is not None
+                vid_stream = VideoFrameStream(p["source"], vsize, frames_per_page, fps=FPS)
+            else:
+                assert src_img is not None
+                # Build slightly over-zoomed photo canvas once, then smoothly crop-zoom per frame for ultra-fast crispness
+                big_photo = build_split_photo_canvas(src_img, big_w, big_h, split_mode, p["focus"], p["base_zoom"])
 
             # Pre-render doodle sticker & caption sticker (with auto luminance contrast!)
             panel_lum = 0.299 * color_rgb[0] + 0.587 * color_rgb[1] + 0.114 * color_rgb[2]
@@ -809,57 +938,66 @@ def main() -> int:
                 for k in range(wobble_steps)
             ]
 
-            for local_f in range(frames_per_page):
-                u = local_f / max(1.0, float(frames_per_page - 1))
+            try:
+                for local_f in range(frames_per_page):
+                    u = local_f / max(1.0, float(frames_per_page - 1))
 
-                # Subtle smooth photo zoom (1.00 -> 1.032) within the 3.0s card
-                z = 1.0 + 0.032 * u
-                cw = big_w / z
-                ch = big_h / z
-                x0 = (big_w - cw) * 0.5
-                y0 = (big_h - ch) * 0.5
-                cur_photo = big_photo.crop((x0, y0, x0 + cw, y0 + ch)).resize((card_w, card_h), Image.Resampling.BILINEAR)
-                photo_arr = np.asarray(cur_photo, dtype=np.float32)
+                    if vid_stream is not None:
+                        live_frame = vid_stream.read_frame()
+                        cur_photo = build_split_photo_canvas(live_frame, card_w, card_h, split_mode, p["focus"], p["base_zoom"])
+                    else:
+                        assert big_photo is not None
+                        # Subtle smooth photo zoom (1.00 -> 1.032) within the 3.0s card
+                        z = 1.0 + 0.032 * u
+                        cw = big_w / z
+                        ch = big_h / z
+                        x0 = (big_w - cw) * 0.5
+                        y0 = (big_h - ch) * 0.5
+                        cur_photo = big_photo.crop((x0, y0, x0 + cw, y0 + ch)).resize((card_w, card_h), Image.Resampling.BILINEAR)
+                    photo_arr = np.asarray(cur_photo, dtype=np.float32)
 
-                # Geometric cutout mask: crisp 6-frame pop-in, then subtle 4fps editorial stop-motion shimmer
-                if local_f < pop_frames:
-                    pu = (local_f + 1) / float(pop_frames)
-                    ease_out = 1.0 - (1.0 - pu) ** 3
-                    geo_mask = render_geo_mask_ss3(card_w, card_h, shapes, pop_scale=0.68 + 0.32 * ease_out, wobble_deg=0.0)
-                else:
-                    step_idx = ((local_f - pop_frames) // 7) % wobble_steps
-                    geo_mask = wobble_masks[step_idx]
+                    # Geometric cutout mask: crisp 6-frame pop-in, then subtle 4fps editorial stop-motion shimmer
+                    if local_f < pop_frames:
+                        pu = (local_f + 1) / float(pop_frames)
+                        ease_out = 1.0 - (1.0 - pu) ** 3
+                        geo_mask = render_geo_mask_ss3(card_w, card_h, shapes, pop_scale=0.68 + 0.32 * ease_out, wobble_deg=0.0)
+                    else:
+                        step_idx = ((local_f - pop_frames) // 7) % wobble_steps
+                        geo_mask = wobble_masks[step_idx]
 
-                # Exact XOR boundary-crossing split-inversion composite!
-                final_photo_alpha = base_half * (1.0 - geo_mask) + (1.0 - base_half) * geo_mask
-                alpha_3 = final_photo_alpha[:, :, None]
-                comp = photo_arr * alpha_3 + color_arr * (1.0 - alpha_3)
-                card_img = Image.fromarray(np.clip(comp, 0, 255).astype(np.uint8), mode="RGB")
+                    # Exact XOR boundary-crossing split-inversion composite!
+                    final_photo_alpha = base_half * (1.0 - geo_mask) + (1.0 - base_half) * geo_mask
+                    alpha_3 = final_photo_alpha[:, :, None]
+                    comp = photo_arr * alpha_3 + color_arr * (1.0 - alpha_3)
+                    card_img = Image.fromarray(np.clip(comp, 0, 255).astype(np.uint8), mode="RGB")
 
-                # Composite playful hand-drawn doodle with gentle 4fps wobble
-                wobble_tick = (local_f // 8) % 2
-                d_ang = -4.0 if wobble_tick == 0 else 4.0
-                doodle_rot = doodle_base.rotate(d_ang, resample=Image.Resampling.BICUBIC, expand=True)
-                dx = int(round(tmpl["doodle_pos"][0] * card_w - doodle_rot.width * 0.5))
-                dy = int(round(tmpl["doodle_pos"][1] * card_h - doodle_rot.height * 0.5))
-                card_img.paste(doodle_rot, (dx, dy), doodle_rot)
+                    # Composite playful hand-drawn doodle with gentle 4fps wobble
+                    wobble_tick = (local_f // 8) % 2
+                    d_ang = -4.0 if wobble_tick == 0 else 4.0
+                    doodle_rot = doodle_base.rotate(d_ang, resample=Image.Resampling.BICUBIC, expand=True)
+                    dx = int(round(tmpl["doodle_pos"][0] * card_w - doodle_rot.width * 0.5))
+                    dy = int(round(tmpl["doodle_pos"][1] * card_h - doodle_rot.height * 0.5))
+                    card_img.paste(doodle_rot, (dx, dy), doodle_rot)
 
-                # Composite crisp handwritten caption sticker
-                cap_cx = int(round(tmpl["caption_pos"][0] * card_w))
-                cap_cy = int(round(tmpl["caption_pos"][1] * card_h))
-                cap_x = max(16, min(card_w - caption_sticker.width - 16, cap_cx - caption_sticker.width // 2))
-                cap_y = max(16, min(card_h - caption_sticker.height - 16, cap_cy - caption_sticker.height // 2))
-                card_img.paste(caption_sticker, (cap_x, cap_y), caption_sticker)
+                    # Composite crisp handwritten caption sticker
+                    cap_cx = int(round(tmpl["caption_pos"][0] * card_w))
+                    cap_cy = int(round(tmpl["caption_pos"][1] * card_h))
+                    cap_x = max(16, min(card_w - caption_sticker.width - 16, cap_cx - caption_sticker.width // 2))
+                    cap_y = max(16, min(card_h - caption_sticker.height - 16, cap_cy - caption_sticker.height // 2))
+                    card_img.paste(caption_sticker, (cap_x, cap_y), caption_sticker)
 
-                # Place inside clean dark #161716 editorial outer frame
-                frame = Image.new("RGB", (WIDTH, HEIGHT), FRAME_BG)
-                frame.paste(card_img, (card_x, card_y))
+                    # Place inside clean dark #161716 editorial outer frame
+                    frame = Image.new("RGB", (WIDTH, HEIGHT), FRAME_BG)
+                    frame.paste(card_img, (card_x, card_y))
 
-                if global_frame in qa_index_set:
-                    qa_captured[global_frame] = frame.copy()
+                    if global_frame in qa_index_set:
+                        qa_captured[global_frame] = frame.copy()
 
-                proc.stdin.write(frame.tobytes())
-                global_frame += 1
+                    proc.stdin.write(frame.tobytes())
+                    global_frame += 1
+            finally:
+                if vid_stream is not None:
+                    vid_stream.close()
 
         proc.stdin.close()
         proc.stdin = None
