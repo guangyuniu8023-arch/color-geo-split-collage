@@ -1,6 +1,6 @@
 ---
 name: color-geo-split-collage
-description: 将用户上传的 1～N 张图片或视频片段（支持图片 + 视频混传，不限数量）离线渲染为 1:1 方形「彩色几何分屏」杂志拼贴短视频（1080×1080、30fps H.264 MP4，每条素材生成 1 页默认 3.0 秒，5 套高饱和色板与几何涂鸦版式自动循环）。深炭灰画框（#161716）内横竖分屏交替，将照片或实时动态视频与柠檬黄/酸绿/亮青/鲜橙/泡泡糖粉五色纯色纸板（#fff999 / #e7ff3d / #69ebf8 / #ff6829 / #f694bf）相对拼合，叠加 3 倍超采样跨界星形/圆形/半月/波浪镂空反转、轻摇手绘小涂鸦与自适应反差手写短句。适用于高饱和潮流拼贴相册与混剪卡点短视频，不用于写实修图或静图导出。
+description: 将用户上传的 1～N 张图片或视频片段（支持图片 + 视频混传，不限数量）离线渲染为 1:1 方形「彩色几何分屏」英文排版杂志拼贴短视频（1080×1080、30fps H.264 MP4，默认纯英文画面文案，每条素材生成 1 页默认 3.0 秒，5 套高饱和色板与几何涂鸦版式自动循环）。深炭灰画框（#161716）内横竖分屏交替，将照片或实时动态视频与柠檬黄/酸绿/亮青/鲜橙/泡泡糖粉五色纯色纸板（#fff999 / #e7ff3d / #69ebf8 / #ff6829 / #f694bf）相对拼合，叠加 3 倍超采样跨界星形/圆形/半月/波浪镂空反转、轻摇手绘小涂鸦与自适应反差英文手写短句。适用于高饱和潮流拼贴相册与混剪卡点短视频，不用于写实修图或静图导出。
 license: "MIT"
 ---
 
@@ -19,8 +19,9 @@ license: "MIT"
 1. **看图/看片构思贴景手写短词（必做）**：
    - 兼容用户上传 **1～N 条图片或视频素材**（支持纯图、纯视频或图+视频混传）。若缺少素材，请用户上传后再执行。
    - 观察每条素材的主体位置（人物五官、宠物、饮品、建筑核心），设定 `focuses` 使主体稳稳落在每页的照片/视频半幅中央。
+   - **画面文字语言铁律**：画面内文字严格默认保持纯英文（与原片英文排版美学一致）：哪怕用户用中文发指令，画面里生成的全部文案也必须写自然、克制、贴合画面的英文，切勿自行写成中文以免违和；仅当用户明确要求「文字改成中文」或亲自给出指定中文词句时，才可使用中文。
    - **严禁照搬模板套话、编造未出现的天气或写僵硬标签**：
-     - 必须依据**每一条素材**真实的色彩、物件、动作或情绪，对应撰写 N 条精炼松弛的手写短句 `captions`（每条 2～3 个英文词或 2～5 个中文字，例如 `"dusk walk"`、`"sweet cup"`、`"午后慢逛"`）；
+     - 必须依据**每一条素材**真实的色彩、物件、动作或情绪，对应撰写 N 条精炼松弛的英文手写短句 `captions`（每条 2～3 个英文词，例如 `"dusk walk"`、`"sweet cup"`、`"slow afternoon"`）；
      - 若用户明确指定文案则原样采用，确保每条短词简短轻快、不撑爆纯色面板。
    - 完整字段说明见[参数与字段说明](references/params.md)。
 
@@ -66,8 +67,8 @@ python3 '<包相对路径>/scripts/render.py' --out 'outputs/geo_collage' --conf
 # 2. 单张照片 -> 直接生成 1 页 3 秒拼贴（绝不强制重复凑页）
 python3 '<包相对路径>/scripts/render.py' --out 'outputs/geo_collage' --config-json '{"sources": ["inputs/p1.jpg"], "captions": ["sweet cup"]}'
 
-# 3. 任意张数中文手写短句 + 自定义焦点与本地授权音频
-python3 '<包相对路径>/scripts/render.py' --out 'outputs/geo_collage' --config-json '{"sources": ["inputs/p1.jpg", "inputs/v2.mp4", "inputs/p3.jpg"], "captions": ["慢步黄昏", "此刻自在", "微甜日常"], "focuses": [[0.5, 0.45], [0.5, 0.42], [0.5, 0.56]], "bgm_path": "inputs/bgm.m4a"}'
+# 3. 任意张数英文手写短句 + 自定义焦点与本地授权音频
+python3 '<包相对路径>/scripts/render.py' --out 'outputs/geo_collage' --config-json '{"sources": ["inputs/p1.jpg", "inputs/v2.mp4", "inputs/p3.jpg"], "captions": ["dusk stroll", "easy moment", "sweet cup"], "focuses": [[0.5, 0.45], [0.5, 0.42], [0.5, 0.56]], "bgm_path": "inputs/bgm.m4a"}'
 ```
 
 ---
@@ -78,7 +79,7 @@ python3 '<包相对路径>/scripts/render.py' --out 'outputs/geo_collage' --conf
 - `references/params.md`：完整 JSON 字段定义、五页色板构图规则与错误码说明。
 - `assets/fonts/IndieFlower-Regular.ttf`：灵动手写英文无衬线字体。
 - `assets/fonts/Schoolbell-Regular.ttf`：圆润手绘笔记英文字体。
-- `assets/fonts/ZCOOLKuaiLe-Regular.ttf`：趣味手写风格简体中文离线兜底字体。
+- `assets/fonts/ZCOOLKuaiLe-Regular.ttf`：仅在用户明确指定中文文案时的字形兜底。
 - `assets/fonts/OFL.txt`：随包字体 SIL Open Font License 1.1 授权文本。
 
 ---
